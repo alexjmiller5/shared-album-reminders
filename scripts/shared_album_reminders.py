@@ -354,6 +354,45 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError("Soma redirect refused; credentials were not forwarded.")
 
 
+def send_heartbeat() -> None:
+    """Send a successful scheduled-run signal without changing the job outcome."""
+    try:
+        target = os.environ.get("SHARED_ALBUM_REMINDERS_HEALTHCHECK_URL")
+        command_json = os.environ.get("SHARED_ALBUM_REMINDERS_HEALTHCHECK_URL_COMMAND")
+        if not target and command_json:
+            command = json.loads(command_json)
+            if (
+                not isinstance(command, list)
+                or not command
+                or any(not isinstance(arg, str) for arg in command)
+            ):
+                raise ValueError("Expected a heartbeat command argument array.")
+            result = subprocess.run(command, capture_output=True, text=True, timeout=5, check=False)
+            if result.returncode:
+                raise ValueError("Heartbeat command failed.")
+            target = result.stdout.strip()
+        if target is None:
+            return
+        url = urllib.parse.urlsplit(target)
+        if (
+            url.scheme != "https"
+            or not url.hostname
+            or url.username
+            or url.password
+            or url.query
+            or url.fragment
+            or any(char.isspace() for char in target)
+        ):
+            raise ValueError("Expected a dedicated HTTPS heartbeat URL.")
+        request = urllib.request.Request(target, data=b"", method="POST")
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=5) as response:
+            if not 200 <= response.status < 300:
+                raise ValueError("Heartbeat was not accepted.")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        # Supplier output, URL and transport errors may contain the ping secret.
+        print("Shared album reminders heartbeat delivery failed.", file=sys.stderr)
+
+
 class SomaClient:
     def __init__(self, config):
         from soma.credentials import read_token
@@ -424,6 +463,7 @@ def main() -> int:
         "--library", type=Path, default=Path.home() / "Pictures/Photos Library.photoslibrary"
     )
     parser.add_argument("--dry-run", action="store_true", help="Preview candidates without writes.")
+    parser.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--config",
         type=Path,
@@ -494,6 +534,8 @@ def main() -> int:
                 cache=args.cache,
             )
             print(json.dumps(result, indent=2))
+            if args.scheduled and not args.dry_run:
+                send_heartbeat()
             return 0
     except (
         OSError,

@@ -1,8 +1,13 @@
 import copy
 import json
+import sqlite3
+import sys
+import urllib.error
 from datetime import UTC, date, datetime
+from types import SimpleNamespace
 
 import pytest
+from test_reminders import make_library
 from test_reminders import reminders as r
 
 A = "11111111-1111-4111-8111-111111111111"
@@ -373,3 +378,158 @@ def test_a_refused_cursor_read_never_writes():
     with pytest.raises(RuntimeError, match="HTTP 500"):
         run(client)
     assert "/v1/rows/create" not in paths(client)
+
+
+@pytest.fixture
+def scheduled_run(tmp_path, monkeypatch):
+    library = make_library(tmp_path)
+    with sqlite3.connect(library / "database/Photos.sqlite") as db:
+        db.execute("UPDATE ZSHARE SET ZUUID = ? WHERE ZUUID = 'album-a'", (A,))
+        db.execute("UPDATE ZSHARE SET ZUUID = ? WHERE ZUUID = 'album-b'", (B,))
+    config = tmp_path / "config.json"
+    state = tmp_path / "state.json"
+    config.write_text(json.dumps(CONFIG))
+    state.write_text(json.dumps(STATE))
+    monkeypatch.delenv("SHARED_ALBUM_REMINDERS_HEALTHCHECK_URL", raising=False)
+    monkeypatch.setenv("SHARED_ALBUM_REMINDERS_HEALTHCHECK_URL_COMMAND", '["get-monitor-url"]')
+    events = []
+
+    def mark_supplier(command, *, capture_output, text, timeout, check):
+        assert command == ["get-monitor-url"]
+        assert capture_output and text and timeout <= 5 and not check
+        events.append("supplier")
+        return SimpleNamespace(returncode=0, stdout="https://heartbeat.example.test/check\n")
+
+    def ping(request, timeout):
+        assert request.full_url == "https://heartbeat.example.test/check"
+        assert request.get_method() == "POST"
+        assert request.data == b""
+        assert not request.has_header("Authorization")
+        assert timeout <= 5
+        events.append("ping")
+        return SimpleNamespace(status=204)
+
+    # urllib responses act as context managers.
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(r.subprocess, "run", mark_supplier)
+    monkeypatch.setattr(
+        r.urllib.request,
+        "build_opener",
+        lambda *handlers: SimpleNamespace(
+            open=lambda request, timeout: nullcontext(ping(request, timeout))
+        ),
+    )
+
+    def invoke(client, *flags):
+        monkeypatch.setattr(r, "SomaClient", lambda _config: client)
+        original = client.request
+
+        def request(path, body=None):
+            events.append(path)
+            return original(path, body)
+
+        client.request = request
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "shared-album-reminders",
+                "--library",
+                str(library),
+                "--config",
+                str(config),
+                "--state",
+                str(state),
+                *flags,
+            ],
+        )
+        return r.main()
+
+    return invoke, events
+
+
+def test_scheduled_heartbeat_follows_created_and_existing_receipts(scheduled_run, capsys):
+    invoke, events = scheduled_run
+    client = Client()
+    original = client.request
+
+    def existing_on_second(path, body=None):
+        if path == "/v1/rows/create" and body["sourceId"] == B:
+            return {
+                "status": 200,
+                "data": {"kind": "existing", "policy": POLICY, "id": body["target"]["id"]},
+            }
+        return original(path, body)
+
+    client.request = existing_on_second
+    assert invoke(client, "--scheduled") == 0
+    report = json.loads(capsys.readouterr().out)
+    assert (report["created"], report["existing"]) == (1, 1)
+    assert events == [
+        "/v1/session",
+        "/v1/rows/pull",
+        "/v1/rows/create",
+        "/v1/rows/create",
+        "supplier",
+        "ping",
+    ]
+
+
+def test_scheduled_heartbeat_accepts_a_verified_zero_change(scheduled_run, capsys):
+    invoke, events = scheduled_run
+    rows = [
+        {"id": r.task_id_for_album(album_id), "label": "Existing", "due": None, "deleted_at": None}
+        for album_id in (A, B)
+    ]
+    assert invoke(Client(sorted(rows, key=lambda row: row["id"])), "--scheduled") == 0
+    assert json.loads(capsys.readouterr().out)["candidates"] == []
+    assert events == ["/v1/session", "/v1/rows/pull", "supplier", "ping"]
+
+
+@pytest.mark.parametrize("flags", [(), ("--scheduled", "--dry-run")])
+def test_manual_and_launchd_previews_leave_heartbeat_unused(scheduled_run, flags):
+    invoke, events = scheduled_run
+    assert invoke(Client(), *flags) == 0
+    assert "supplier" not in events
+    assert "ping" not in events
+
+
+def test_scheduled_unconfirmed_write_leaves_heartbeat_unused(scheduled_run, capsys):
+    invoke, events = scheduled_run
+    client = Client()
+    original = client.request
+
+    def refuse_second(path, body=None):
+        if path == "/v1/rows/create" and body["sourceId"] == B:
+            return {"status": 503, "data": None}
+        return original(path, body)
+
+    client.request = refuse_second
+    assert invoke(client, "--scheduled") == 1
+    assert "unconfirmed" in capsys.readouterr().err
+    assert events == ["/v1/session", "/v1/rows/pull", "/v1/rows/create", "/v1/rows/create"]
+
+
+def test_scheduled_heartbeat_failure_does_not_change_committed_outcome(
+    scheduled_run, capsys, monkeypatch
+):
+    invoke, events = scheduled_run
+    url = "https://heartbeat.example.test/check"
+    monkeypatch.setenv("SHARED_ALBUM_REMINDERS_HEALTHCHECK_URL", url)
+
+    def unreachable(request, timeout):
+        events.append("unreachable")
+        raise urllib.error.URLError(f"failure containing {url}")
+
+    monkeypatch.setattr(
+        r.urllib.request, "build_opener", lambda *handlers: SimpleNamespace(open=unreachable)
+    )
+    assert invoke(Client(), "--scheduled") == 0
+    out = capsys.readouterr()
+    assert json.loads(out.out)["created"] == 2
+    assert events.count("/v1/rows/create") == 2
+    assert events[-1] == "unreachable"
+    assert "supplier" not in events
+    assert "heartbeat" in out.err.lower()
+    assert url not in out.err

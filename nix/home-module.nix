@@ -22,6 +22,11 @@ in {
       default = "${config.xdg.configHome}/shared-album-reminders/config.json";
       description = "Runtime service configuration created with --configure.";
     };
+    healthcheckUrlCommand = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [];
+      description = "Optional command argv that supplies the project's scheduled heartbeat URL.";
+    };
     hour = lib.mkOption {
       type = lib.types.ints.between 0 23;
       default = 9;
@@ -40,7 +45,11 @@ in {
       config = {
         Label = "org.shared-album-reminders.daily";
         ProgramArguments = [ (lib.getExe package) "--library" cfg.library "--config" cfg.configFile ]
-          ++ lib.optional cfg.dryRun "--dry-run";
+          ++ (if cfg.dryRun then [ "--dry-run" ] else [ "--scheduled" ]);
+        EnvironmentVariables = lib.mkIf (!cfg.dryRun && cfg.healthcheckUrlCommand != []) {
+          SHARED_ALBUM_REMINDERS_HEALTHCHECK_URL_COMMAND =
+            builtins.toJSON cfg.healthcheckUrlCommand;
+        };
         StartCalendarInterval = [{ Hour = cfg.hour; Minute = 0; }];
         StandardOutPath = logPath;
         StandardErrorPath = logPath;

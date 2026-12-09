@@ -75,6 +75,18 @@ After a successful installed dry run, set `dryRun = false`. Optional `hour`,
 runtime code never points at a working tree. Native Photos privacy grants and
 Keychain access must work from launchd, not just an interactive terminal.
 
+To monitor the daily job, set
+`services.shared-album-reminders.healthcheckUrlCommand` to the argument array of
+a trusted command that reads the app's dedicated heartbeat URL from secure
+storage. Only command arguments, with no credential values, belong in Nix.
+An alternate scheduler can provide `SHARED_ALBUM_REMINDERS_HEALTHCHECK_URL`
+from its own secure runtime and invoke the job with `--scheduled`. The URL is
+separate from the Soma token and is never sent to Soma. A scheduled run signals
+success only once the Photos read, task projection and all required creation
+receipts are verified. A successful scan with zero changes also qualifies.
+Manual runs and previews leave the check alone. Match the monitor's time zone
+and schedule to the installed job. A failure leaves a missed heartbeat.
+
 ## Service contract
 
 The app uses supported Soma HTTP interfaces because the installed CLI has
