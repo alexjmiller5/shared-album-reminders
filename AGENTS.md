@@ -28,6 +28,8 @@ Photo copying remains manual.
 - The module's optional `healthcheckUrlCommand` supplies a dedicated URL
   separately from the Soma credential. Only a scheduled, non-preview run
   sends a success heartbeat after a complete read and validated receipts.
-  Monitoring transport or supplier failures cannot invalidate a completed run.
+  An unconfirmed create-only receipt sends an explicit failure with its HTTP
+  status when available. Reruns reconcile the same IDs. Monitoring transport or
+  supplier failures cannot invalidate a completed run.
 - Verify with `just test`, `just check` and Nix package/check builds. Synthetic
   tests precede behavior changes. Never use real Photos/task records as fixtures.

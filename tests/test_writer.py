@@ -401,8 +401,13 @@ def scheduled_run(tmp_path, monkeypatch):
         return SimpleNamespace(returncode=0, stdout="https://heartbeat.example.test/check\n")
 
     def ping(request, timeout):
-        assert request.full_url == "https://heartbeat.example.test/check"
         assert request.get_method() == "POST"
+        if request.full_url.endswith("/fail"):
+            assert request.full_url == "https://heartbeat.example.test/check/fail"
+            assert request.data == b"Task creation is unconfirmed (Soma HTTP 503)."
+            events.append("fail")
+            return SimpleNamespace(status=204)
+        assert request.full_url == "https://heartbeat.example.test/check"
         assert request.data == b""
         assert not request.has_header("Authorization")
         assert timeout <= 5
@@ -495,7 +500,7 @@ def test_manual_and_launchd_previews_leave_heartbeat_unused(scheduled_run, flags
     assert "ping" not in events
 
 
-def test_scheduled_unconfirmed_write_leaves_heartbeat_unused(scheduled_run, capsys):
+def test_scheduled_unconfirmed_write_reports_a_failure_without_a_success(scheduled_run, capsys):
     invoke, events = scheduled_run
     client = Client()
     original = client.request
@@ -508,7 +513,14 @@ def test_scheduled_unconfirmed_write_leaves_heartbeat_unused(scheduled_run, caps
     client.request = refuse_second
     assert invoke(client, "--scheduled") == 1
     assert "unconfirmed" in capsys.readouterr().err
-    assert events == ["/v1/session", "/v1/rows/pull", "/v1/rows/create", "/v1/rows/create"]
+    assert events == [
+        "/v1/session",
+        "/v1/rows/pull",
+        "/v1/rows/create",
+        "/v1/rows/create",
+        "supplier",
+        "fail",
+    ]
 
 
 def test_scheduled_heartbeat_failure_does_not_change_committed_outcome(

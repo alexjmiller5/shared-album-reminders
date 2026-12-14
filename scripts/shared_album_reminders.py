@@ -274,6 +274,10 @@ def read_task_arrivals(client, config: dict, cache: Path | None) -> list[dict]:
     return tasks
 
 
+class UnconfirmedTaskCreation(ValueError):
+    """The create-only request did not return a verifiable receipt."""
+
+
 def run_reminders(albums, config, state, client, *, today, now, dry_run, cache=None):
     from soma.creation import validate_creation_receipt, validate_creation_session
 
@@ -340,11 +344,15 @@ def run_reminders(albums, config, state, client, *, today, now, dry_run, cache=N
                 "updatedAt": row["updated_at"],
                 "values": values,
             }
-            receipt = validate_creation_receipt(request, client.request("/v1/rows/create", request))
+            try:
+                response = client.request("/v1/rows/create", request)
+            except ValueError:
+                raise UnconfirmedTaskCreation("Task creation is unconfirmed.") from None
+            receipt = validate_creation_receipt(request, response)
             if receipt is None:
-                raise ValueError(
-                    "Task creation is unconfirmed. Rerun safely to check the same IDs."
-                )
+                status = response.get("status")
+                detail = f" (Soma HTTP {status})" if isinstance(status, int) else ""
+                raise UnconfirmedTaskCreation(f"Task creation is unconfirmed{detail}.")
             result[receipt["kind"]] += 1
     return result
 
@@ -354,8 +362,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError("Soma redirect refused; credentials were not forwarded.")
 
 
-def send_heartbeat() -> None:
-    """Send a successful scheduled-run signal without changing the job outcome."""
+def send_heartbeat(failure: UnconfirmedTaskCreation | None = None) -> None:
+    """Report a verified outcome without changing the scheduled job exit status."""
     try:
         target = os.environ.get("SHARED_ALBUM_REMINDERS_HEALTHCHECK_URL")
         command_json = os.environ.get("SHARED_ALBUM_REMINDERS_HEALTHCHECK_URL_COMMAND")
@@ -384,7 +392,10 @@ def send_heartbeat() -> None:
             or any(char.isspace() for char in target)
         ):
             raise ValueError("Expected a dedicated HTTPS heartbeat URL.")
-        request = urllib.request.Request(target, data=b"", method="POST")
+        if failure is not None:
+            target = target.rstrip("/") + "/fail"
+        body = b"" if failure is None else str(failure).encode()
+        request = urllib.request.Request(target, data=body, method="POST")
         with urllib.request.build_opener(NoRedirect()).open(request, timeout=5) as response:
             if not 200 <= response.status < 300:
                 raise ValueError("Heartbeat was not accepted.")
@@ -537,6 +548,14 @@ def main() -> int:
             if args.scheduled and not args.dry_run:
                 send_heartbeat()
             return 0
+    except UnconfirmedTaskCreation as error:
+        if args.scheduled and not args.dry_run:
+            send_heartbeat(error)
+        print(
+            f"Shared album reminders failed: {error} Rerun safely to check the same IDs.",
+            file=sys.stderr,
+        )
+        return 1
     except (
         OSError,
         ValueError,
